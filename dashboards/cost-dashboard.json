@@ -1,0 +1,34 @@
+{
+  "title": "Enterprise Copilot Cost Dashboard",
+  "panels": [
+    {
+      "type": "stat",
+      "title": "Total Cost by Route",
+      "targets": [
+        {
+          "expr": "sum by (route) (copilot_estimated_cost_usd_total)"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Latency P95",
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum(rate(copilot_request_latency_seconds_bucket[5m])) by (le, route))"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Cache Hit Ratio",
+      "targets": [
+        {
+          "expr": "sum(rate(copilot_cache_hits_total[5m])) / sum(rate(copilot_cache_lookups_total[5m]))"
+        }
+      ]
+    }
+  ],
+  "schemaVersion": 39,
+  "version": 1
+}

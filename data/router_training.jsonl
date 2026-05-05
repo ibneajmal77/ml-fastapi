@@ -1,0 +1,5 @@
+{"message":"Summarize this policy in one sentence.","route":"simple_chat","use_tools":false,"outcome_score":1.0}
+{"message":"Extract the fields into JSON schema output.","route":"structured_extraction","use_tools":false,"outcome_score":1.0}
+{"message":"Search for the quarterly planning guide and summarize it.","route":"tool_use","use_tools":true,"outcome_score":1.0}
+{"message":"Give me a detailed answer about rollout risks and mitigation plan.","route":"general_chat","use_tools":false,"outcome_score":1.0}
+{"message":"Draft an email to the account owner about the open ticket.","route":"tool_use","use_tools":true,"outcome_score":1.0}

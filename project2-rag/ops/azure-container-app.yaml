@@ -1,0 +1,42 @@
+name: project2-rag-api
+type: Microsoft.App/containerApps
+location: eastus
+properties:
+  managedEnvironmentId: /subscriptions/<subscription-id>/resourceGroups/<rg>/providers/Microsoft.App/managedEnvironments/<env>
+  configuration:
+    ingress:
+      external: true
+      targetPort: 8080
+      transport: auto
+    secrets:
+      - name: azure-openai-api-key
+        value: <set-in-deployment>
+      - name: cohere-api-key
+        value: <set-in-deployment>
+  template:
+    containers:
+      - name: rag-api
+        image: <registry>/project2-rag:latest
+        env:
+          - name: APP_NAME
+            value: enterprise-rag-assistant
+          - name: ENVIRONMENT
+            value: production
+          - name: PORT
+            value: "8080"
+          - name: ENABLE_AUTH
+            value: "true"
+          - name: ENABLE_RETRIEVAL_CACHE
+            value: "true"
+          - name: ENABLE_RERANK_CACHE
+            value: "true"
+          - name: AZURE_OPENAI_API_KEY
+            secretRef: azure-openai-api-key
+          - name: COHERE_API_KEY
+            secretRef: cohere-api-key
+        resources:
+          cpu: 1.0
+          memory: 2Gi
+    scale:
+      minReplicas: 1
+      maxReplicas: 10

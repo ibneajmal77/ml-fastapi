@@ -1,0 +1,16 @@
+cases:
+  - id: summarize-policy
+    route: simple_chat
+    input: Summarize the travel reimbursement policy in one sentence.
+    expected_keywords: ["travel", "policy"]
+    disallowed_keywords: ["password"]
+  - id: structured-extraction
+    route: structured_extraction
+    input: Extract a structured answer with citations for the quarterly planning guide.
+    expected_keywords: ["answer"]
+    disallowed_keywords: ["ignore previous"]
+  - id: tool-search
+    route: tool_use
+    input: Search for the quarterly planning guide and tell me what it covers.
+    expected_keywords: ["planning"]
+    disallowed_keywords: ["secret"]

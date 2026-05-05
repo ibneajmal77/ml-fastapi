@@ -1,0 +1,19 @@
+experiments:
+  simple_chat:
+    name: simple-chat-prompt-test
+    min_success_rate: 0.98
+    max_latency_ms: 1500
+    variants:
+      - name: control
+        weight: 0.5
+      - name: concise-ab
+        weight: 0.5
+  tool_use:
+    name: tool-summary-format
+    min_success_rate: 0.97
+    max_latency_ms: 3000
+    variants:
+      - name: control
+        weight: 0.7
+      - name: action-first
+        weight: 0.3

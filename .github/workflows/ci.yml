@@ -1,0 +1,64 @@
+name: ci
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+      - name: Lockfile presence
+        run: test -f requirements.lock.txt
+      - name: Ruff
+        run: ruff check .
+      - name: Pytest
+        run: pytest
+      - name: Golden eval dataset validation
+        run: |
+          python - <<'PY'
+          import yaml
+          from pathlib import Path
+          data = yaml.safe_load(Path("evals/golden_dataset.yaml").read_text())
+          assert "cases" in data and data["cases"], "golden dataset is empty"
+          print(f"loaded {len(data['cases'])} eval cases")
+          PY
+      - name: Router training dataset validation
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          lines = [json.loads(line) for line in Path("data/router_training.jsonl").read_text().splitlines() if line.strip()]
+          assert lines, "router training dataset is empty"
+          print(f"loaded {len(lines)} router training records")
+          PY
+      - name: Router eval dataset validation
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          lines = [json.loads(line) for line in Path("data/router_eval.jsonl").read_text().splitlines() if line.strip()]
+          assert lines, "router eval dataset is empty"
+          print(f"loaded {len(lines)} router eval records")
+          PY
+      - name: Experiment registry validation
+        run: |
+          python - <<'PY'
+          import yaml
+          from pathlib import Path
+          data = yaml.safe_load(Path("experiments/registry.yaml").read_text())
+          assert "experiments" in data and data["experiments"], "experiment registry is empty"
+          print(f"loaded {len(data['experiments'])} experiments")
+          PY
+      - name: Live eval gate
+        if: ${{ env.AZURE_OPENAI_ENDPOINT != '' && env.AZURE_OPENAI_API_KEY != '' }}
+        run: python scripts/run_evals.py

@@ -1,0 +1,38 @@
+name: project2-rag-ci
+
+on:
+  push:
+    paths:
+      - "project2-rag/**"
+      - ".github/workflows/project2-rag-ci.yml"
+  pull_request:
+    paths:
+      - "project2-rag/**"
+      - ".github/workflows/project2-rag-ci.yml"
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: project2-rag
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.lock.txt
+
+      - name: Lint
+        run: ruff check app tests
+
+      - name: Run tests
+        run: pytest
+
+      - name: Run RAG eval gate
+        run: python scripts/run_evals.py

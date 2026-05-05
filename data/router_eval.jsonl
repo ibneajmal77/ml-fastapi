@@ -1,0 +1,4 @@
+{"message":"Search the internal directory for Alice Johnson.","route":"tool_use","use_tools":true,"outcome_score":1.0}
+{"message":"Return the answer as structured JSON with citations.","route":"structured_extraction","use_tools":false,"outcome_score":1.0}
+{"message":"Summarize this release note briefly.","route":"simple_chat","use_tools":false,"outcome_score":1.0}
+{"message":"Explain the production risks of this rollout in detail.","route":"general_chat","use_tools":false,"outcome_score":1.0}
