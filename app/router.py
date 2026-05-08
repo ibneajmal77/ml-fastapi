@@ -1,8 +1,8 @@
 from dataclasses import dataclass
 from pathlib import Path
 
-from app.schemas import ChatRequest
 from app.router_learning import LearnedRouterModel
+from app.schemas import ChatRequest
 
 
 @dataclass(slots=True)

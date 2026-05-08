@@ -39,7 +39,7 @@ class FakePipeline:
                 _, key, start, end = op
                 values = self.redis.data.get(key, [])
                 if start < 0:
-                    start = len(values) + start
+                    start = max(len(values) + start, 0)
                 if end < 0:
                     end = len(values) + end
                 self.redis.data[key] = values[start : end + 1]

@@ -167,16 +167,6 @@ Project1/
 |   |
 |   `-- workflows/                        GitHub automation location
 |
-|-- project2-rag/                         Separate sibling RAG-focused subproject
-|   |-- app/                              Independent RAG application
-|   |-- evals/                            RAG eval assets
-|   |-- ops/                              RAG deployment assets
-|   |-- tests/                            RAG tests
-|   |-- Dockerfile
-|   |-- docker-compose.yml
-|   |-- pyproject.toml
-|   `-- README.md
-|
 |-- Dockerfile                            App container image
 |-- docker-compose.yml                    Local multi-service runtime
 |-- pyproject.toml                        Python dependencies and tooling

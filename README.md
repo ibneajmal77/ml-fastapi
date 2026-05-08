@@ -57,11 +57,31 @@ This starts:
 - `prometheus` on `:9090`
 - `grafana` on `:3000`
 
-Warmup is controlled by `ENABLE_WARMUP=true` and preloads the embedding path during startup.
+Docker installs the pinned external dependencies from `requirements.lock.txt`, including the
+test tools, so validation does not depend on host Python:
+
+```bash
+docker build -t enterprise-copilot .
+docker run --rm enterprise-copilot python -m pytest
+docker run --rm enterprise-copilot python -m ruff check .
+```
+
+For real chat traffic, create `.env` from `.env.example` and set at least:
+
+- `AZURE_OPENAI_ENDPOINT`
+- `AZURE_OPENAI_API_KEY`
+- `AZURE_OPENAI_CHAT_DEPLOYMENT`
+- `AZURE_OPENAI_SMALL_CHAT_DEPLOYMENT`
+- `AZURE_OPENAI_EMBEDDING_DEPLOYMENT`
+
+Compose overrides `REDIS_URL` to `redis://redis:6379/0` so the app container talks to the
+Redis service instead of its own localhost. Warmup is controlled by `ENABLE_WARMUP`; it is
+disabled by default for local containers until real Azure OpenAI credentials are configured.
 
 ## Endpoints
 
 - `GET /healthz`
+- `GET /readyz`
 - `GET /metrics`
 - `POST /v1/chat`
 - `POST /v1/chat/stream`

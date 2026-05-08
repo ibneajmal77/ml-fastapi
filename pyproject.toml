@@ -39,6 +39,17 @@ include = ["app*"]
 [tool.ruff]
 line-length = 100
 target-version = "py311"
+exclude = ["build"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP"]
+ignore = [
+    # Existing FastAPI route declarations intentionally use Depends(...) defaults.
+    "B008",
+    # The current codebase has several readable route/schema literals over 100 chars.
+    "E501",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_default_fixture_loop_scope = "function"

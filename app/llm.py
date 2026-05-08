@@ -4,6 +4,7 @@ from typing import Any
 
 from openai import AsyncAzureOpenAI
 
+from app.circuit_breaker import CircuitBreaker
 from app.config import Settings
 from app.schemas import ChatMessage, ChatRequest, JudgeVerdict, StructuredAnswer, UsageStats
 from app.tools import ToolGateway
@@ -12,60 +13,93 @@ from app.tools import ToolGateway
 class AzureOpenAIService:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
-        self.client = AsyncAzureOpenAI(
-            api_key=settings.azure_openai_api_key,
-            api_version=settings.azure_openai_api_version,
-            azure_endpoint=settings.azure_openai_endpoint,
-            timeout=settings.request_timeout_seconds,
+        self.client: AsyncAzureOpenAI | None = None
+        self.circuit_breaker = CircuitBreaker(
+            failure_threshold=settings.llm_circuit_breaker_failure_threshold,
+            reset_seconds=settings.llm_circuit_breaker_reset_seconds,
         )
 
-    def _messages(self, system_prompt: str, history: list[ChatMessage], user_message: str) -> list[dict[str, str]]:
+    def _client(self) -> AsyncAzureOpenAI:
+        if self.client is None:
+            missing = []
+            if not self.settings.azure_openai_endpoint:
+                missing.append("AZURE_OPENAI_ENDPOINT")
+            if not self.settings.azure_openai_api_key:
+                missing.append("AZURE_OPENAI_API_KEY")
+            if missing:
+                raise RuntimeError(f"Missing Azure OpenAI configuration: {', '.join(missing)}")
+            self.client = AsyncAzureOpenAI(
+                api_key=self.settings.azure_openai_api_key,
+                api_version=self.settings.azure_openai_api_version,
+                azure_endpoint=self.settings.azure_openai_endpoint,
+                timeout=self.settings.request_timeout_seconds,
+            )
+        return self.client
+
+    def _messages(
+        self,
+        system_prompt: str,
+        history: list[ChatMessage],
+        user_message: str,
+    ) -> list[dict[str, str]]:
         messages = [{"role": "system", "content": system_prompt}]
         messages.extend(message.model_dump(include={"role", "content"}) for message in history)
         messages.append({"role": "user", "content": user_message})
         return messages
 
     async def embed_text(self, text: str) -> list[float]:
-        response = await self.client.embeddings.create(
-            model=self.settings.azure_openai_embedding_deployment,
-            input=text,
+        response = await self.circuit_breaker.call(
+            lambda: self._client().embeddings.create(
+                model=self.settings.azure_openai_embedding_deployment,
+                input=text,
+            )
         )
         return list(response.data[0].embedding)
 
     async def judge_answer(self, model: str, prompt: str) -> JudgeVerdict:
-        response = await self.client.beta.chat.completions.parse(
-            model=model,
-            messages=[
-                {
-                    "role": "system",
-                    "content": "You are a strict evaluator. Return only the structured verdict.",
-                },
-                {
-                    "role": "user",
-                    "content": prompt,
-                },
-            ],
-            response_format=JudgeVerdict,
-            temperature=0.0,
+        response = await self.circuit_breaker.call(
+            lambda: self._client().beta.chat.completions.parse(
+                model=model,
+                messages=[
+                    {
+                        "role": "system",
+                        "content": (
+                            "You are a strict evaluator. "
+                            "Return only the structured verdict."
+                        ),
+                    },
+                    {
+                        "role": "user",
+                        "content": prompt,
+                    },
+                ],
+                response_format=JudgeVerdict,
+                temperature=0.0,
+            )
         )
         parsed = response.choices[0].message.parsed
         return parsed or JudgeVerdict(score=0.0, reasoning="judge_parse_failure", passed=False)
 
     async def summarize_messages(self, messages: list[ChatMessage], model: str) -> str:
         content = "\n".join(f"{message.role}: {message.content}" for message in messages)
-        response = await self.client.chat.completions.create(
-            model=model,
-            messages=[
-                {
-                    "role": "system",
-                    "content": "Summarize the conversation briefly. Preserve unresolved asks and user intent.",
-                },
-                {
-                    "role": "user",
-                    "content": content,
-                },
-            ],
-            temperature=0.0,
+        response = await self.circuit_breaker.call(
+            lambda: self._client().chat.completions.create(
+                model=model,
+                messages=[
+                    {
+                        "role": "system",
+                        "content": (
+                            "Summarize the conversation briefly. "
+                            "Preserve unresolved asks and user intent."
+                        ),
+                    },
+                    {
+                        "role": "user",
+                        "content": content,
+                    },
+                ],
+                temperature=0.0,
+            )
         )
         return response.choices[0].message.content or "Conversation summary unavailable."
 
@@ -77,10 +111,12 @@ class AzureOpenAIService:
         user_message: str,
         temperature: float = 0.0,
     ) -> tuple[str, UsageStats]:
-        response = await self.client.chat.completions.create(
-            model=deployment,
-            messages=self._messages(system_prompt, history, user_message),
-            temperature=temperature,
+        response = await self.circuit_breaker.call(
+            lambda: self._client().chat.completions.create(
+                model=deployment,
+                messages=self._messages(system_prompt, history, user_message),
+                temperature=temperature,
+            )
         )
         choice = response.choices[0]
         usage = response.usage
@@ -101,11 +137,13 @@ class AzureOpenAIService:
         user_message: str,
         temperature: float = 0.0,
     ) -> tuple[StructuredAnswer, UsageStats]:
-        response = await self.client.beta.chat.completions.parse(
-            model=deployment,
-            messages=self._messages(system_prompt, history, user_message),
-            response_format=StructuredAnswer,
-            temperature=temperature,
+        response = await self.circuit_breaker.call(
+            lambda: self._client().beta.chat.completions.parse(
+                model=deployment,
+                messages=self._messages(system_prompt, history, user_message),
+                response_format=StructuredAnswer,
+                temperature=temperature,
+            )
         )
         choice = response.choices[0]
         usage = response.usage
@@ -130,12 +168,14 @@ class AzureOpenAIService:
         temperature: float = 0.0,
     ) -> tuple[str, list[dict[str, Any]], UsageStats]:
         messages = self._messages(system_prompt, history, user_message)
-        initial = await self.client.chat.completions.create(
-            model=deployment,
-            messages=messages,
-            tools=tool_gateway.definitions,
-            tool_choice="auto",
-            temperature=temperature,
+        initial = await self.circuit_breaker.call(
+            lambda: self._client().chat.completions.create(
+                model=deployment,
+                messages=messages,
+                tools=tool_gateway.definitions,
+                tool_choice="auto",
+                temperature=temperature,
+            )
         )
         choice = initial.choices[0]
         tool_results: list[dict[str, Any]] = []
@@ -153,10 +193,12 @@ class AzureOpenAIService:
                         "content": result.get("trusted_content", json.dumps(result)),
                     }
                 )
-            final = await self.client.chat.completions.create(
-                model=deployment,
-                messages=messages,
-                temperature=temperature,
+            final = await self.circuit_breaker.call(
+                lambda: self._client().chat.completions.create(
+                    model=deployment,
+                    messages=messages,
+                    temperature=temperature,
+                )
             )
             final_choice = final.choices[0]
             usage = final.usage
@@ -189,11 +231,13 @@ class AzureOpenAIService:
         user_message: str,
         temperature: float = 0.0,
     ) -> AsyncIterator[str]:
-        stream = await self.client.chat.completions.create(
-            model=deployment,
-            messages=self._messages(system_prompt, history, user_message),
-            stream=True,
-            temperature=temperature,
+        stream = self.circuit_breaker.stream(
+            lambda: self._client().chat.completions.create(
+                model=deployment,
+                messages=self._messages(system_prompt, history, user_message),
+                stream=True,
+                temperature=temperature,
+            )
         )
         async for chunk in stream:
             if not chunk.choices:

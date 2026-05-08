@@ -1,9 +1,10 @@
 import json
 import logging
 import time
-from datetime import UTC, datetime
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import FastAPI
@@ -16,45 +17,65 @@ from app.cache import SemanticCache
 from app.config import Settings, get_settings
 from app.context_builder import ContextBuilder
 from app.costs import CostTracker
+from app.events import EventRecorder
 from app.experiments import ExperimentRegistry
-from app.guards import BudgetGuard, RateLimiter
+from app.guards import BudgetGuard, RateLimiter, RequestBudget
 from app.ingestion import DocumentIngestionService
 from app.llm import AzureOpenAIService
 from app.logging_config import configure_logging
 from app.memory import ConversationMemory
 from app.metrics import (
-    ACTIVE_PROMPT_VERSION,
-    CACHE_POLICY_DECISIONS,
     CACHE_HITS,
     CACHE_LOOKUPS,
+    CACHE_POLICY_DECISIONS,
     ESTIMATED_COST,
-    PROMPT_VARIANT_ASSIGNMENT,
     REQUEST_COUNTER,
     REQUEST_LATENCY,
-    ROUTER_DECISIONS,
 )
 from app.prompts import PromptRegistry
 from app.redaction import PiiRedactor
 from app.retrieval import RetrievalIndex
-from app.router import RequestRouter
+from app.router import RequestRouter, RouteDecision
 from app.router_learning import RouterRegistry, RouterTrainer
 from app.safety import SafetyPolicy
-from app.secrets import SecretProvider
 from app.schemas import (
     CacheEntry,
     ChatMessage,
     ChatRequest,
     ChatResponse,
-    ExperimentAssignment,
-    ExperimentOutcome,
+    PromptSelection,
+    RetrievalResult,
+    SafetyDecision,
+    SanitizedContent,
     StreamingChunk,
     UsageStats,
 )
+from app.secrets import SecretProvider
 from app.tools import ToolGateway
 from app.tracing import TraceClient
 from app.workflows import WorkflowEngine
 
 LOGGER = logging.getLogger(__name__)
+
+
+@dataclass(slots=True)
+class ChatPreparationRefusal:
+    safety: SafetyDecision
+
+
+@dataclass(slots=True)
+class PreparedChatContext:
+    request: ChatRequest
+    budget: RequestBudget
+    safety: SafetyDecision
+    sanitized_input: SanitizedContent
+    was_truncated: bool
+    decision: RouteDecision
+    prompt_selection: PromptSelection
+    history: list[ChatMessage]
+    retrieval_results: list[RetrievalResult]
+    query_embedding: list[float] | None
+    cache_entry: CacheEntry | None
 
 
 class CopilotService:
@@ -93,6 +114,7 @@ class CopilotService:
         self.tracing = TraceClient(settings)
         self.authenticator = Authenticator(settings)
         self.experiments = ExperimentRegistry(settings.experiment_registry_path, redis_client)
+        self.events = EventRecorder(redis_client, self.experiments)
         self.prompts = PromptRegistry(settings, experiments=self.experiments)
         self.costs = CostTracker(settings, redis_client)
         self.analytics = OfflineAnalytics(redis_client)
@@ -117,57 +139,27 @@ class CopilotService:
             LOGGER.warning("warmup_embedding_failed")
 
     async def chat(self, request: ChatRequest) -> ChatResponse:
-        budget = self.budgets.validate_message(request.message)
-        safety = self.safety_policy.check_input(request.message)
-        if not safety.allowed:
+        context = await self._prepare_chat_context(request)
+        if isinstance(context, ChatPreparationRefusal):
             return ChatResponse(
                 route="refusal",
                 model="policy",
-                answer=self.safety_policy.refusal_message(safety),
-                safety=safety.model_dump(),
+                answer=self.safety_policy.refusal_message(context.safety),
+                safety=context.safety.model_dump(),
             )
-        sanitized_input = self.redactor.sanitize(request.message)
-        request = request.model_copy(update={"message": sanitized_input.text})
-        truncated_message, was_truncated = self.context_builder.truncate_user_input(request.message)
-        request = request.model_copy(update={"message": truncated_message})
-        budget.truncated = was_truncated
-        budget.message = truncated_message
-        await self.rate_limiter.check(request.tenant_id, request.user_id)
-        decision = self.router.decide(request)
-        await self._record_router_event(request, decision.route, decision.source, decision.confidence)
-        prompt_selection = self.prompts.select(decision.route, request.user_id, request.session_id)
-        await self._record_prompt_assignment(
-            request=request,
-            route=decision.route,
-            version=prompt_selection.version,
-            variant=prompt_selection.variant,
-            experiment=prompt_selection.experiment,
-        )
-        history = self.context_builder.constrain_history(
-            await self.memory.get_messages(request.user_id, request.session_id)
-        )
-        retrieval_results = await self._retrieve_context(request)
-        if retrieval_results:
-            history = history + [
-                ChatMessage(
-                    role="system",
-                    content=self.safety_policy.sanitize_external_content(
-                        "\n\n".join(f"{item.title}: {item.content}" for item in retrieval_results),
-                        "retrieval",
-                    ),
-                )
-            ]
-        query_embedding = await self._get_query_embedding(request.message)
-        cache_entry = await self._lookup_cache(
-            request,
-            decision.route,
-            decision.deployment,
-            prompt_selection.version,
-            prompt_selection.variant,
-            query_embedding,
-        )
+        request = context.request
+        budget = context.budget
+        safety = context.safety
+        sanitized_input = context.sanitized_input
+        was_truncated = context.was_truncated
+        decision = context.decision
+        prompt_selection = context.prompt_selection
+        history = context.history
+        retrieval_results = context.retrieval_results
+        query_embedding = context.query_embedding
+        cache_entry = context.cache_entry
         if cache_entry is not None:
-            await self._record_experiment_outcome(
+            await self.events.record_experiment_outcome(
                 request=request,
                 route=decision.route,
                 variant=prompt_selection.variant,
@@ -188,7 +180,7 @@ class CopilotService:
                 estimated_cost_usd=cache_entry.estimated_cost_usd,
                 tool_results=cache_entry.tool_results,
                 usage=cache_entry.usage,
-                safety={**safety.model_dump(), "pii_redactions": sanitized_input.redactions, "truncated": was_truncated},
+                safety=self._safety_payload(safety, sanitized_input, was_truncated),
                 retrieval_results=[item.model_dump() for item in retrieval_results],
             )
         trace = self.tracing.trace_request(
@@ -246,7 +238,10 @@ class CopilotService:
         await self.memory.summarize_if_needed(request.user_id, request.session_id)
         cost = self.costs.estimate(decision.deployment, usage)
         await self.costs.record(request.user_id, decision.route, decision.deployment, cost)
-        ESTIMATED_COST.labels(route=decision.route, model=decision.deployment).inc(cost.estimated_cost_usd)
+        ESTIMATED_COST.labels(
+            route=decision.route,
+            model=decision.deployment,
+        ).inc(cost.estimated_cost_usd)
         response = ChatResponse(
             route=decision.route,
             model=decision.deployment,
@@ -259,7 +254,7 @@ class CopilotService:
             estimated_cost_usd=cost.estimated_cost_usd,
             tool_results=tool_results,
             usage=usage,
-            safety={**safety.model_dump(), "pii_redactions": sanitized_input.redactions, "truncated": was_truncated},
+            safety=self._safety_payload(safety, sanitized_input, was_truncated),
             retrieval_results=[item.model_dump() for item in retrieval_results],
         )
         await self._store_cache(request, response, query_embedding)
@@ -292,7 +287,7 @@ class CopilotService:
             },
         )
         duration = time.perf_counter() - start
-        await self._record_experiment_outcome(
+        await self.events.record_experiment_outcome(
             request=request,
             route=decision.route,
             variant=prompt_selection.variant,
@@ -306,56 +301,30 @@ class CopilotService:
         return response
 
     async def stream_chat(self, request: ChatRequest) -> AsyncIterator[str]:
-        self.budgets.validate_message(request.message)
-        safety = self.safety_policy.check_input(request.message)
-        if not safety.allowed:
+        context = await self._prepare_chat_context(request)
+        if isinstance(context, ChatPreparationRefusal):
             yield self._sse(
                 StreamingChunk(
                     type="done",
-                    data={"answer": self.safety_policy.refusal_message(safety), "safety": safety.model_dump()},
+                    data={
+                        "answer": self.safety_policy.refusal_message(context.safety),
+                        "safety": context.safety.model_dump(),
+                    },
                 )
             )
             return
-        sanitized_input = self.redactor.sanitize(request.message)
-        request = request.model_copy(update={"message": sanitized_input.text})
-        truncated_message, was_truncated = self.context_builder.truncate_user_input(request.message)
-        request = request.model_copy(update={"message": truncated_message})
-        await self.rate_limiter.check(request.tenant_id, request.user_id)
-        decision = self.router.decide(request)
-        await self._record_router_event(request, decision.route, decision.source, decision.confidence)
-        prompt_selection = self.prompts.select(decision.route, request.user_id, request.session_id)
-        await self._record_prompt_assignment(
-            request=request,
-            route=decision.route,
-            version=prompt_selection.version,
-            variant=prompt_selection.variant,
-            experiment=prompt_selection.experiment,
-        )
-        history = self.context_builder.constrain_history(
-            await self.memory.get_messages(request.user_id, request.session_id)
-        )
-        retrieval_results = await self._retrieve_context(request)
-        if retrieval_results:
-            history = history + [
-                ChatMessage(
-                    role="system",
-                    content=self.safety_policy.sanitize_external_content(
-                        "\n\n".join(f"{item.title}: {item.content}" for item in retrieval_results),
-                        "retrieval",
-                    ),
-                )
-            ]
-        query_embedding = await self._get_query_embedding(request.message)
-        cache_entry = await self._lookup_cache(
-            request,
-            decision.route,
-            decision.deployment,
-            prompt_selection.version,
-            prompt_selection.variant,
-            query_embedding,
-        )
+        request = context.request
+        safety = context.safety
+        sanitized_input = context.sanitized_input
+        was_truncated = context.was_truncated
+        decision = context.decision
+        prompt_selection = context.prompt_selection
+        history = context.history
+        retrieval_results = context.retrieval_results
+        query_embedding = context.query_embedding
+        cache_entry = context.cache_entry
         if cache_entry is not None:
-            await self._record_experiment_outcome(
+            await self.events.record_experiment_outcome(
                 request=request,
                 route=decision.route,
                 variant=prompt_selection.variant,
@@ -376,7 +345,7 @@ class CopilotService:
                         "prompt_version": cache_entry.prompt_version,
                         "prompt_variant": cache_entry.prompt_variant,
                         "experiment": prompt_selection.experiment,
-                        "safety": {**safety.model_dump(), "pii_redactions": sanitized_input.redactions, "truncated": was_truncated},
+                        "safety": self._safety_payload(safety, sanitized_input, was_truncated),
                         "estimated_cost_usd": cache_entry.estimated_cost_usd,
                         "retrieval_results": [item.model_dump() for item in retrieval_results],
                     },
@@ -442,7 +411,10 @@ class CopilotService:
                 cost = self.costs.estimate(decision.deployment, usage)
                 cost_value = cost.estimated_cost_usd
                 await self.costs.record(request.user_id, decision.route, decision.deployment, cost)
-                ESTIMATED_COST.labels(route=decision.route, model=decision.deployment).inc(cost_value)
+                ESTIMATED_COST.labels(
+                    route=decision.route,
+                    model=decision.deployment,
+                ).inc(cost_value)
             response = ChatResponse(
                 route=decision.route,
                 model=decision.deployment,
@@ -453,14 +425,16 @@ class CopilotService:
                 prompt_variant=prompt_selection.variant,
                 experiment=prompt_selection.experiment,
                 estimated_cost_usd=cost_value,
-                tool_results=tool_results if decision.allow_tools and self.settings.enable_tool_calls else [],
+                tool_results=(
+                    tool_results if decision.allow_tools and self.settings.enable_tool_calls else []
+                ),
                 usage=usage or UsageStats(),
-                safety={**safety.model_dump(), "pii_redactions": sanitized_input.redactions, "truncated": was_truncated},
+                safety=self._safety_payload(safety, sanitized_input, was_truncated),
                 retrieval_results=[item.model_dump() for item in retrieval_results],
             )
             await self._store_cache(request, response, query_embedding)
             duration = time.perf_counter() - start
-            await self._record_experiment_outcome(
+            await self.events.record_experiment_outcome(
                 request=request,
                 route=decision.route,
                 variant=prompt_selection.variant,
@@ -478,7 +452,7 @@ class CopilotService:
                 "prompt_version": prompt_selection.version,
                 "prompt_variant": prompt_selection.variant,
                 "experiment": prompt_selection.experiment,
-                "safety": {**safety.model_dump(), "pii_redactions": sanitized_input.redactions, "truncated": was_truncated},
+                "safety": self._safety_payload(safety, sanitized_input, was_truncated),
                 "estimated_cost_usd": cost_value,
                 "retrieval_results": [item.model_dump() for item in retrieval_results],
             }
@@ -486,11 +460,107 @@ class CopilotService:
                 payload["usage"] = usage.model_dump()
             yield self._sse(StreamingChunk(type="done", data=payload))
         except Exception as exc:
+            LOGGER.exception(
+                "stream_chat_failed",
+                extra={
+                    "extra_fields": {
+                        "user_id": request.user_id,
+                        "tenant_id": request.tenant_id,
+                        "route": decision.route,
+                        "router_source": decision.source,
+                    }
+                },
+            )
             yield self._sse(StreamingChunk(type="error", content=str(exc)))
 
     @staticmethod
     def _sse(chunk: StreamingChunk) -> str:
         return f"data: {json.dumps(chunk.model_dump(exclude_none=True))}\n\n"
+
+    @staticmethod
+    def _safety_payload(
+        safety: SafetyDecision,
+        sanitized_input: SanitizedContent,
+        was_truncated: bool,
+    ) -> dict[str, Any]:
+        return {
+            **safety.model_dump(),
+            "pii_redactions": sanitized_input.redactions,
+            "truncated": was_truncated,
+        }
+
+    async def _prepare_chat_context(
+        self,
+        request: ChatRequest,
+    ) -> PreparedChatContext | ChatPreparationRefusal:
+        budget = self.budgets.validate_message(request.message)
+        safety = self.safety_policy.check_input(request.message)
+        if not safety.allowed:
+            return ChatPreparationRefusal(safety=safety)
+
+        sanitized_input = self.redactor.sanitize(request.message)
+        request = request.model_copy(update={"message": sanitized_input.text})
+        truncated_message, was_truncated = self.context_builder.truncate_user_input(request.message)
+        request = request.model_copy(update={"message": truncated_message})
+        budget.truncated = was_truncated
+        budget.message = truncated_message
+
+        await self.rate_limiter.check(request.tenant_id, request.user_id)
+        decision = self.router.decide(request)
+        await self.events.record_router_event(
+            request,
+            decision.route,
+            decision.source,
+            decision.confidence,
+        )
+
+        prompt_selection = self.prompts.select(decision.route, request.user_id, request.session_id)
+        await self.events.record_prompt_assignment(
+            request=request,
+            route=decision.route,
+            version=prompt_selection.version,
+            variant=prompt_selection.variant,
+            experiment=prompt_selection.experiment,
+        )
+
+        history = self.context_builder.constrain_history(
+            await self.memory.get_messages(request.user_id, request.session_id)
+        )
+        retrieval_results = await self._retrieve_context(request)
+        if retrieval_results:
+            history = history + [
+                ChatMessage(
+                    role="system",
+                    content=self.safety_policy.sanitize_external_content(
+                        "\n\n".join(f"{item.title}: {item.content}" for item in retrieval_results),
+                        "retrieval",
+                    ),
+                )
+            ]
+
+        query_embedding = await self._get_query_embedding(request.message)
+        cache_entry = await self._lookup_cache(
+            request,
+            decision.route,
+            decision.deployment,
+            prompt_selection.version,
+            prompt_selection.variant,
+            query_embedding,
+        )
+
+        return PreparedChatContext(
+            request=request,
+            budget=budget,
+            safety=safety,
+            sanitized_input=sanitized_input,
+            was_truncated=was_truncated,
+            decision=decision,
+            prompt_selection=prompt_selection,
+            history=history,
+            retrieval_results=retrieval_results,
+            query_embedding=query_embedding,
+            cache_entry=cache_entry,
+        )
 
     async def _lookup_cache(
         self,
@@ -530,7 +600,11 @@ class CopilotService:
     ) -> None:
         if not self.settings.enable_semantic_cache:
             return
-        if not self.cache.should_cache(response.route, response.tool_results, response.estimated_cost_usd):
+        if not self.cache.should_cache(
+            response.route,
+            response.tool_results,
+            response.estimated_cost_usd,
+        ):
             CACHE_POLICY_DECISIONS.labels(route=response.route, decision="skip").inc()
             return
         CACHE_POLICY_DECISIONS.labels(route=response.route, decision="store").inc()
@@ -565,94 +639,24 @@ class CopilotService:
         except Exception:
             return None
 
-    async def _retrieve_context(self, request: ChatRequest):
+    async def _retrieve_context(self, request: ChatRequest) -> list[RetrievalResult]:
         query = request.retrieval_query or request.message
         try:
             embedding = await self.llm.embed_text(query)
         except Exception:
             return []
-        return await self.retrieval.search(request.tenant_id, embedding, principal_id=request.user_id, top_k=3)
+        return await self.retrieval.search(
+            request.tenant_id,
+            embedding,
+            principal_id=request.user_id,
+            top_k=3,
+        )
 
     async def _summarize_messages(self, messages: list[ChatMessage]) -> str:
         return await self.llm.summarize_messages(
             messages=messages,
             model=self.settings.azure_openai_small_chat_deployment,
         )
-
-    async def _record_prompt_assignment(
-        self,
-        request: ChatRequest,
-        route: str,
-        version: str,
-        variant: str,
-        experiment: str,
-    ) -> None:
-        PROMPT_VARIANT_ASSIGNMENT.labels(
-            route=route,
-            version=version,
-            variant=variant,
-            experiment=experiment,
-        ).inc()
-        ACTIVE_PROMPT_VERSION.labels(
-            route=route,
-            version=version,
-            variant=variant,
-            experiment=experiment,
-        ).set(1)
-        await self.experiments.log_assignment(
-            ExperimentAssignment(
-                experiment=experiment,
-                route=route,
-                variant=variant,
-                user_id=request.user_id,
-                session_id=request.session_id,
-            )
-        )
-
-    async def _record_router_event(
-        self,
-        request: ChatRequest,
-        route: str,
-        source: str,
-        confidence: float,
-    ) -> None:
-        ROUTER_DECISIONS.labels(route=route, source=source).inc()
-        await self.redis.rpush(
-            "router:decisions",
-            json.dumps(
-                {
-                    "tenant_id": request.tenant_id,
-                    "user_id": request.user_id,
-                    "route": route,
-                    "router_source": source,
-                    "confidence": confidence,
-                }
-            ),
-        )
-
-    async def _record_experiment_outcome(
-        self,
-        request: ChatRequest,
-        route: str,
-        variant: str,
-        experiment: str,
-        latency_ms: float,
-        success: bool,
-        score: float,
-    ) -> None:
-        await self.experiments.log_outcome(
-            ExperimentOutcome(
-                experiment=experiment,
-                route=route,
-                variant=variant,
-                user_id=request.user_id,
-                session_id=request.session_id,
-                score=score,
-                latency_ms=latency_ms,
-                success=success,
-            )
-        )
-
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):

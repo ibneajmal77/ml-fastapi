@@ -1,6 +1,6 @@
 import logging
 
-from app.logging_config import JsonFormatter, REQUEST_ID_CTX
+from app.logging_config import REQUEST_ID_CTX, JsonFormatter
 
 
 def test_json_formatter_includes_request_id():

@@ -2,7 +2,7 @@ import logging
 import time
 import uuid
 
-from fastapi import Depends, FastAPI, Header, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
 
 from app.logging_config import REQUEST_ID_CTX
@@ -27,24 +27,24 @@ def get_service(request: Request) -> CopilotService:
 
 
 async def require_user(
-    request: Request,
+    service: CopilotService = Depends(get_service),
     authorization: str | None = Header(default=None),
 ) -> dict:
-    service = get_service(request)
     return await service.authenticator.require_user(authorization)
 
 
 async def require_admin(
-    request: Request,
+    service: CopilotService = Depends(get_service),
     authorization: str | None = Header(default=None),
 ) -> dict:
-    service = get_service(request)
     claims = await service.authenticator.require_user(authorization)
     return service.authenticator.ensure_admin(claims)
 
 
 def apply_claims_context(chat_request: ChatRequest, claims: dict, service: CopilotService) -> ChatRequest:
     principal_id = service.authenticator.principal_id(claims)
+    # In local dev with auth disabled, tenant_id falls back to the request payload.
+    # Production must enable auth so the tenant comes from verified token claims.
     return chat_request.model_copy(
         update={
             "user_id": principal_id,
@@ -60,6 +60,8 @@ def apply_workflow_claims_context(
     service: CopilotService,
 ) -> WorkflowRequest:
     principal_id = service.authenticator.principal_id(claims)
+    # In local dev with auth disabled, tenant_id falls back to the request payload.
+    # Production must enable auth so the tenant comes from verified token claims.
     return workflow_request.model_copy(
         update={
             "user_id": principal_id,
@@ -111,6 +113,26 @@ async def log_requests(request: Request, call_next):
 @app.get("/healthz")
 async def healthcheck() -> dict[str, str]:
     return {"status": "ok"}
+
+
+@app.get("/readyz")
+async def readiness(service: CopilotService = Depends(get_service)) -> dict[str, dict[str, str]]:
+    checks = {
+        "redis": "ok",
+        "azure_openai_config": "ok",
+    }
+    try:
+        await service.redis.ping()
+    except Exception:
+        checks["redis"] = "failed"
+    if not service.settings.azure_openai_endpoint or not service.settings.azure_openai_api_key:
+        checks["azure_openai_config"] = "missing"
+    if any(value != "ok" for value in checks.values()):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"status": "not_ready", "checks": checks},
+        )
+    return {"status": "ready", "checks": checks}
 
 
 @app.get("/metrics")

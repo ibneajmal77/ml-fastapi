@@ -1,8 +1,8 @@
 import tiktoken
 
 from app.config import Settings
-from app.schemas import ChatMessage
 from app.safety import SafetyPolicy
+from app.schemas import ChatMessage
 
 
 class ContextBuilder:

@@ -4,6 +4,11 @@ import re
 from dataclasses import dataclass
 from math import sqrt
 
+try:
+    import numpy as np
+except ImportError:  # pragma: no cover - production installs scikit-learn, which brings numpy.
+    np = None
+
 from redis.asyncio import Redis
 
 from app.schemas import CacheEntry
@@ -70,6 +75,14 @@ class SemanticCache:
         return hashlib.sha256(normalized_query.encode("utf-8")).hexdigest()[:16]
 
     def _cosine_similarity(self, left: list[float], right: list[float]) -> float:
+        if np is not None and len(left) == len(right):
+            left_vector = np.asarray(left, dtype=float)
+            right_vector = np.asarray(right, dtype=float)
+            denominator = float(np.linalg.norm(left_vector) * np.linalg.norm(right_vector))
+            if denominator == 0:
+                return 0.0
+            return float(np.dot(left_vector, right_vector)) / denominator
+
         numerator = sum(a * b for a, b in zip(left, right, strict=False))
         left_norm = sqrt(sum(a * a for a in left))
         right_norm = sqrt(sum(b * b for b in right))
@@ -89,7 +102,14 @@ class SemanticCache:
         query_embedding: list[float] | None = None,
     ) -> CacheMatch | None:
         normalized = self._normalize(query)
-        scope_key = self._scope_key(tenant_id, user_id, route, model, prompt_version, prompt_variant)
+        scope_key = self._scope_key(
+            tenant_id,
+            user_id,
+            route,
+            model,
+            prompt_version,
+            prompt_variant,
+        )
         candidates = await self.redis.hgetall(scope_key)
         best_match: CacheMatch | None = None
         candidate_values = list(candidates.values())[: self.max_candidates]
@@ -124,7 +144,14 @@ class SemanticCache:
         query_embedding: list[float] | None = None,
     ) -> None:
         normalized = self._normalize(query)
-        scope_key = self._scope_key(tenant_id, user_id, route, model, prompt_version, prompt_variant)
+        scope_key = self._scope_key(
+            tenant_id,
+            user_id,
+            route,
+            model,
+            prompt_version,
+            prompt_variant,
+        )
         cache_key = self._query_hash(normalized)
         payload = json.dumps(
             {

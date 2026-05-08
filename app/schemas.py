@@ -1,6 +1,6 @@
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class ChatMessage(BaseModel):
@@ -116,6 +116,8 @@ class ExperimentOutcome(BaseModel):
 
 
 class RouterPromotionRecord(BaseModel):
+    model_config = ConfigDict(protected_namespaces=())
+
     version: str
     model_path: str
     eval_accuracy: float

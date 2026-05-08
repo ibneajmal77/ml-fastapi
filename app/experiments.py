@@ -26,7 +26,7 @@ class ExperimentRegistry:
     def assign(self, route: str, user_id: str, session_id: str) -> str:
         config = self.get_route_experiment(route)
         variants = config.get("variants", [{"name": "control", "weight": 1.0}])
-        digest = hashlib.sha256(f"{route}:{user_id}:{session_id}".encode("utf-8")).hexdigest()
+        digest = hashlib.sha256(f"{route}:{user_id}:{session_id}".encode()).hexdigest()
         bucket = int(digest[:8], 16) % 10000
         cumulative = 0
         for variant in variants:

@@ -20,7 +20,7 @@ class DocumentIngestionService:
         paragraphs = [part.strip() for part in request.content.split("\n\n") if part.strip()]
         chunks: list[DocumentChunk] = []
         for index, paragraph in enumerate(paragraphs, start=1):
-            chunk_id = sha1(f"{request.document_id}:{index}".encode("utf-8")).hexdigest()[:12]
+            chunk_id = sha1(f"{request.document_id}:{index}".encode()).hexdigest()[:12]
             chunks.append(
                 DocumentChunk(
                     document_id=request.document_id,

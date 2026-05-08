@@ -12,3 +12,4 @@
 
 - `CONFIG_SCHEMA_VERSION=1.0`
 - `REDIS_NAMESPACE_VERSION=v1`
+- Redis key patterns and TTLs are documented in [redis-schema.md](redis-schema.md).

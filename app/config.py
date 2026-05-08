@@ -27,6 +27,8 @@ class Settings(BaseSettings):
     azure_openai_chat_deployment: str = "gpt-4o"
     azure_openai_small_chat_deployment: str = "gpt-4o-mini"
     azure_openai_embedding_deployment: str = "text-embedding-3-small"
+    llm_circuit_breaker_failure_threshold: int = Field(default=5, ge=1)
+    llm_circuit_breaker_reset_seconds: int = Field(default=60, ge=1)
 
     enable_key_vault: bool = False
     azure_key_vault_url: str = ""

@@ -1,2 +1,0 @@
-"""Enterprise RAG foundation package."""
-
